@@ -1,0 +1,8 @@
+{
+  "name": "focus-blocker",
+  "version": "0.1.0",
+  "description": "Standalone app blocker: local enforcer + optional AI agent layer",
+  "main": "src/main.js",
+  "scripts": { "start": "electron ." },
+  "devDependencies": { "electron": "latest" }
+}
