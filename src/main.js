@@ -77,7 +77,11 @@ app.whenReady().then(() => {
       if (m) { p.message = m; showOverlay(p); }
     } catch {}
   });
+  enforcer.on('cleared', ({ remaining }) => {
+    if (!remaining && overlay && !overlay.isDestroyed()) overlay.hide();
+  });
   enforcer.start();
+  console.log('[main] enforcer started');
 });
 app.on('before-quit', () => { quitting = true; });
 

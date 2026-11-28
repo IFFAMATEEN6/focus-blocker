@@ -37,9 +37,13 @@ function scanWindows() {
   return new Promise(res => {
     const b64 = Buffer.from(PS, 'utf16le').toString('base64');
     execFile('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
-      { maxBuffer: 80 * 1024 * 1024, windowsHide: true, timeout: 180000 }, (e, out) => {
-        let rows = []; try { rows = JSON.parse(out || '[]'); } catch {}
-        res(Array.isArray(rows) ? rows : [rows]);
+      { maxBuffer: 80 * 1024 * 1024, windowsHide: true, timeout: 180000 }, (e, out, stderr) => {
+        if (e) console.error('[scan] PowerShell error:', e.message, stderr);
+        let rows = [];
+        try { rows = JSON.parse(out || '[]'); } catch { console.error('[scan] JSON parse failed:', String(out).slice(0, 300)); }
+        rows = Array.isArray(rows) ? rows : [rows];
+        console.log('[scan] rows found:', rows.length);
+        res(rows);
       });
   });
 }
@@ -53,14 +57,31 @@ function walk(dir, depth, acc) {            // exes inside an app's own folder (
   }
   return acc;
 }
-
+// Built-in apps often keep their real exe in Program Files\<Publisher>\<AppName>, outside the Store package.
+function vendorExes(appName) {
+  const key = String(appName).toLowerCase().replace(/^microsoft\./, '').replace(/[^a-z0-9]/g, '');
+  if (key.length < 4) return [];
+  const norm = s => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const acc = [];
+  for (const base of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']].filter(Boolean)) {
+    let pubs; try { pubs = fs.readdirSync(base, { withFileTypes: true }); } catch { continue; }
+    for (const p of pubs) {
+      if (!p.isDirectory()) continue;
+      const pubPath = path.join(base, p.name);
+      if (norm(p.name) === key) walk(pubPath, 2, acc);
+      let subs; try { subs = fs.readdirSync(pubPath, { withFileTypes: true }); } catch { continue; }
+      for (const s of subs) if (s.isDirectory() && norm(s.name) === key) walk(path.join(pubPath, s.name), 2, acc);
+    }
+  }
+  return acc;
+}
 function groupsWindows(rows) {
   const g = [];
   for (const r of rows) {
     if (!r || !r.name || SKIPNAME.test(r.name)) continue;
     if (r.kind === 'store') {
       const core = [].concat(r.exes || []).filter(Boolean);
-      if (core.length) g.push({ name: r.name, core, extra: inside(r.root || '') ? walk(r.root, 1, []) : [], icon: r.icon, png: true });
+            if (core.length) g.push({ name: r.name, core, extra: [...(inside(r.root || '') ? walk(r.root, 1, []) : []), ...vendorExes(r.name)], icon: r.icon, png: true });
     } else if (r.exe) {
       const dir = path.dirname(r.exe);
       g.push({ name: r.name, core: [path.basename(r.exe)], png: false,
@@ -101,16 +122,15 @@ async function finish(groups) {
   const lc = s => s.toLowerCase(), coreOwner = new Set(), extraCount = new Map();
   list.forEach(g => g.core.forEach(e => coreOwner.add(lc(e))));
   list.forEach(g => new Set(g.extra.map(lc)).forEach(e => extraCount.set(e, (extraCount.get(e) || 0) + 1)));
-  const apps = [];
-  for (const g of list) {
+  const apps = await Promise.all(list.map(async g => {
     const extra = g.extra.filter(e => !GENERIC.test(e) && !coreOwner.has(lc(e)) && extraCount.get(lc(e)) === 1);
     const exes = [...new Map([...g.core, ...extra].map(e => [lc(e), e])).values()];
     let icon = null;
     try {
       if (g.icon) icon = g.png ? 'data:image/png;base64,' + fs.readFileSync(g.icon).toString('base64') : iconFn ? await iconFn(g.icon) : null;
     } catch {}
-    apps.push({ name: g.name.replace(/^Microsoft\./, ''), exes, icon });
-  }
+    return { name: g.name.replace(/^Microsoft\./, ''), exes, icon };
+  }));
   return apps.sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -119,7 +139,7 @@ function refresh() {
   pending = (async () => {
     const groups = process.platform === 'win32' ? groupsWindows(await scanWindows()) : process.platform === 'darwin' ? groupsMac() : groupsLinux();
     mem = await finish(groups);
-    try { fs.writeFileSync(cacheFile, JSON.stringify({ at: Date.now(), apps: mem })); } catch {}
+    if (mem.length) { try { fs.writeFileSync(cacheFile, JSON.stringify({ at: Date.now(), apps: mem })); } catch {} }
     return mem;
   })().finally(() => { pending = null; });
   return pending;
@@ -128,6 +148,6 @@ function init(dir, iconFunction) {
   iconFn = iconFunction; cacheFile = path.join(dir, 'apps-cache-v2.json');
   try { const c = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); mem = c.apps; if (Date.now() - c.at > 864e5) refresh(); } catch {}
 }
-const get = async () => mem || refresh();
+const get = async () => (mem && mem.length ? mem : refresh());
 
 module.exports = { init, get, refresh };
