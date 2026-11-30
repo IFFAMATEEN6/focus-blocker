@@ -20,13 +20,16 @@ function prune() {
 const isProtected = n => PROTECTED.has(n.toLowerCase()) || n.toLowerCase() === path.basename(process.execPath).toLowerCase();
 
 // items: [{ name, minutes, exes? }]  (exes defaults to [name])
+// items: [{ name, minutes, exes?, web? }]. A web app has web.appId and no exes (it is closed by window, not by process).
 function start(items, goal = '', smart = false) {
   const started = [], skipped = [];
   for (const it of items || []) {
     const name = String(it.name || '').trim(), min = Number(it.minutes);
-    const exes = [...new Set((it.exes && it.exes.length ? it.exes : [name]).map(e => String(e).trim()).filter(e => e && !isProtected(e)))];
-    if (!name || !(min >= 1 && min <= 720) || !exes.length) { skipped.push(name || '?'); continue; }
-    st.blocks[name.toLowerCase()] = { name, exes, endsAt: Date.now() + min * 60000 };
+    const list = Array.isArray(it.exes) ? it.exes : [name];
+    const exes = [...new Set(list.map(e => String(e).trim()).filter(e => e && !isProtected(e)))];
+    const web = it.web && /^[a-p]{32}$/.test(it.web.appId) ? { appId: it.web.appId } : null;
+    if (!name || !(min >= 1 && min <= 720) || (!exes.length && !web)) { skipped.push(name || '?'); continue; }
+    st.blocks[name.toLowerCase()] = { name, exes, web, endsAt: Date.now() + min * 60000 };
     started.push(name);
   }
   st.goal = goal; st.smart = smart; save();

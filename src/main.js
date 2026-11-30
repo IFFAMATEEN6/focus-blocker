@@ -3,6 +3,7 @@ const path = require('path');
 const P = require('./core/processes');
 const session = require('./core/session');
 const installed = require('./core/installed');
+const webguard = require('./core/webguard');
 const { Enforcer } = require('./core/enforcer');
 const agent = require('./agent/agent');
 
@@ -11,7 +12,7 @@ const web = f => path.join(__dirname, 'ui', f);
 const prefs = { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true };
 let win, overlay, quitting = false;
 const lastAi = new Map(), manual = new Map();
-let appIndex = new Map();                       // app label (lowercase) -> { label, exes, icon }
+let appIndex = new Map();                       // app label (lowercase) -> { label, exes, icon, web }
 
 const iconOf = async p => {
   try { const i = await app.getFileIcon(p, { size: 'large' }); return i.isEmpty() ? null : i.toDataURL(); } catch { return null; }
@@ -40,50 +41,53 @@ function showOverlay(p) {
   overlay.show(); overlay.focus();
 }
 
-const changed = () => win && !win.isDestroyed() && win.webContents.send('session:changed');
+const changed = () => { webguard.sync(session.active()); if (win && !win.isDestroyed()) win.webContents.send('session:changed'); };
 
-// One entry per app: installed apps (offline scan) + running windows we could not match + manually added.
+// One entry per app: installed apps (offline scan, incl. browser web apps) + running windows we could not match + manually added.
 async function allApps(refresh) {
   const [inst, run, wins] = await Promise.all([
     refresh ? installed.refresh() : installed.get(), P.runningNames(),
     process.platform === 'win32' ? P.listApps() : Promise.resolve([])]);
-  const list = inst.map(a => ({ label: a.name, exes: a.exes, icon: a.icon }));
+  const list = inst.map(a => ({ label: a.name, exes: a.exes, icon: a.icon, web: a.web }));
   const known = new Set(list.flatMap(a => a.exes.map(e => e.toLowerCase())));
-  for (const w of wins) if (!known.has(w.name.toLowerCase())) list.push({ label: w.name.replace(/\.exe$/i, ''), exes: [w.name], icon: null });
+  for (const w of wins) if (!known.has(w.name.toLowerCase())) list.push({ label: w.name.replace(/\.exe$/i, ''), exes: [w.name], icon: null, web: null });
   for (const m of manual.values()) if (!list.some(a => a.label.toLowerCase() === m.label.toLowerCase())) list.push(m);
-  const out = list.filter(a => a.exes.length && !session.isProtected(a.exes[0]))
+  const out = list.filter(a => a.web || (a.exes.length && !session.isProtected(a.exes[0])))
     .map(a => ({ ...a, running: a.exes.some(e => run.has(e.toLowerCase())) }))
     .sort((a, b) => (b.running - a.running) || a.label.localeCompare(b.label));
   appIndex = new Map(out.map(a => [a.label.toLowerCase(), a]));
   return out;
 }
 const find = n => appIndex.get(String(n).toLowerCase()) || manual.get(String(n).toLowerCase());
-const resolve = items => (items || []).map(i => { const a = find(i.name); return a ? { name: a.label, minutes: i.minutes, exes: a.exes } : null; }).filter(Boolean);
+const resolve = items => (items || []).map(i => {
+  const a = find(i.name); return a ? { name: a.label, minutes: i.minutes, exes: a.exes, web: a.web } : null;
+}).filter(Boolean);
+
+const onBlocked = async b => {
+  const attempts = session.logAttempt(b.name);
+  const p = { app: b.name, endsAt: b.endsAt, attempts, message: `${b.name} is blocked for now. Stay with what you are doing.` };
+  showOverlay(p);                                   // instant, local, works offline
+  if (!agent.available() || !session.smart()) return;
+  if (Date.now() - (lastAi.get(b.name) || 0) < 30000) return;   // cost control
+  lastAi.set(b.name, Date.now());
+  try {                                             // optional, replaces the fixed message when it arrives
+    const m = await agent.overlayMessage({ app: b.name, goal: session.goal(), attempts, minutesLeft: Math.ceil((b.endsAt - Date.now()) / 60000) });
+    if (m) { p.message = m; showOverlay(p); }
+  } catch {}
+};
 
 app.whenReady().then(() => {
   session.init(app.getPath('userData'));
   installed.init(app.getPath('userData'), iconOf);
+  webguard.init(app.getPath('userData'), (name, endsAt) => onBlocked({ name, endsAt }));
   createWindow();
   const enforcer = new Enforcer(session);
-  enforcer.on('blocked', async b => {
-    const attempts = session.logAttempt(b.name);
-    const p = { app: b.name, endsAt: b.endsAt, attempts, message: `${b.name} is blocked for now. Stay with what you are doing.` };
-    showOverlay(p);                                   // instant, local, works offline
-    if (!agent.available() || !session.smart()) return;
-    if (Date.now() - (lastAi.get(b.name) || 0) < 30000) return;   // cost control
-    lastAi.set(b.name, Date.now());
-    try {                                             // optional, replaces the fixed message when it arrives
-      const m = await agent.overlayMessage({ app: b.name, goal: session.goal(), attempts, minutesLeft: Math.ceil((b.endsAt - Date.now()) / 60000) });
-      if (m) { p.message = m; showOverlay(p); }
-    } catch {}
-  });
-  enforcer.on('cleared', ({ remaining }) => {
-    if (!remaining && overlay && !overlay.isDestroyed()) overlay.hide();
-  });
+  enforcer.on('blocked', onBlocked);
   enforcer.start();
-  console.log('[main] enforcer started');
+  webguard.sync(session.active());
+  setInterval(() => webguard.sync(session.active()), 5000);
 });
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => { quitting = true; webguard.stop(); });
 
 ipcMain.handle('apps:list', (_, o) => allApps(o && o.refresh));
 ipcMain.handle('apps:browse', async () => {
@@ -91,7 +95,7 @@ ipcMain.handle('apps:browse', async () => {
     filters: process.platform === 'win32' ? [{ name: 'Programs', extensions: ['exe'] }] : [] });
   if (r.canceled || !r.filePaths[0]) return null;
   const file = r.filePaths[0], exe = path.basename(file), label = exe.replace(/\.(exe|app)$/i, '');
-  const a = { label, exes: [exe], icon: await iconOf(file) };
+  const a = { label, exes: [exe], icon: await iconOf(file), web: null };
   manual.set(label.toLowerCase(), a); return a;
 });
 ipcMain.handle('session:state', () => session.active());
@@ -105,7 +109,7 @@ ipcMain.handle('agent:suggest', async (_, goal) => {
 ipcMain.handle('session:start', async (_, { items, goal, smart }) => {
   let res;
   if (smart && agent.available()) {
-    // the agent only knows friendly names; this wrapper maps them to the app's exes
+    // the agent only knows friendly names; this wrapper maps them to the app's exes / web app id
     const api = { start: (blocks, g, s) => session.start(resolve(blocks), g, s) };
     try { res = await agent.start({ goal, items }, api); } catch {}       // AI failed -> fall through to local
   }

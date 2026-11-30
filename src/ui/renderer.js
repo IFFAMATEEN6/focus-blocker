@@ -28,7 +28,7 @@ function render() {
   const blocked = new Set(blocks.map(b => b.name.toLowerCase()));
   blocks.forEach(b => { const a = apps.find(x => x.label.toLowerCase() === b.name.toLowerCase()); list.append(row(b.name, a && a.icon, '', b)); });
   apps.filter(a => !blocked.has(a.label.toLowerCase()) && a.label.toLowerCase().includes(q))
-    .forEach(a => list.append(row(a.label, a.icon, a.running ? 'Running now' : '')));
+    .forEach(a => list.append(row(a.label, a.icon, a.web ? 'Browser web app' : a.running ? 'Running now' : '')));
   $('#count').textContent = sel.size + ' app' + (sel.size === 1 ? '' : 's') + ' selected';
   $('#start').disabled = !sel.size; $('#end').hidden = !blocks.length; tick();
 }
